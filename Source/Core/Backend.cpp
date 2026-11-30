@@ -31,8 +31,8 @@ static BackendSpec g_fastppcx86 = {
   .targetArch = TargetArch::X86_64,
   .elfMachine = 62, // EM_X86_64
   .archName = "x86_64",
-  .defaultRootfsBase = "Ubuntu-24.04",
-  .defaultRootfsDesktop = "Ubuntu-24.04",
+  .defaultRootfsBase = "ArchLinux-x86_64-vk",
+  .defaultRootfsDesktop = "ArchLinux-x86_64-vk",
   .binfmtName = "FEX-x86_64",
   .stableOptDir = "fastppcx86-stable",
 };

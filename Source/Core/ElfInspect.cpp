@@ -31,6 +31,7 @@ ProbeResult ProbeFile(const std::string& path) {
   if (hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F') {
     uint8_t elf_class = hdr[4];
     uint8_t elf_data = hdr[5];
+    res.elf_class = elf_class;
 
     // Check AppImage magic at offset 8: 'A' 'I' 0x02
     if (n >= 11 && hdr[8] == 'A' && hdr[9] == 'I' && hdr[10] == 0x02) {
@@ -69,7 +70,14 @@ ProbeResult ProbeFile(const std::string& path) {
 
       res.machine = ehdr.e_machine;
       res.type = ehdr.e_type;
-      res.kind = FileKind::Foreign_Other;
+      if (res.is_appimage) {
+        res.appimage_offset = ehdr.e_shoff + (static_cast<uint64_t>(ehdr.e_shnum) * ehdr.e_shentsize);
+        res.kind = FileKind::AppImage;
+      } else if (ehdr.e_machine == EM_386) {
+        res.kind = FileKind::Foreign_X86_32;
+      } else {
+        res.kind = FileKind::Foreign_Other;
+      }
     } else {
       res.kind = FileKind::Foreign_Other;
     }
@@ -94,14 +102,6 @@ ProbeResult ProbeFile(const std::string& path) {
   return res;
 }
 
-std::optional<ElfDetails> InspectTarget(const std::string& path) {
-  ProbeResult probe = ProbeFile(path);
-  if (!IsTargetBinary(probe)) {
-    return std::nullopt;
-  }
-  return InspectElf64(path);
-}
-
 // DT_RPATH and DT_RUNPATH are one string of colon-separated directories.
 static void AppendSplitPaths(const char* value, std::vector<std::string>& out) {
   std::string all(value);
@@ -117,7 +117,10 @@ static void AppendSplitPaths(const char* value, std::vector<std::string>& out) {
   }
 }
 
-std::optional<ElfDetails> InspectElf64(const std::string& path) {
+namespace {
+
+template<typename Ehdr, typename Phdr, typename Dyn, uint8_t ExpectedClass>
+std::optional<ElfDetails> InspectElfTyped(const std::string& path) {
   ProbeResult probe = ProbeFile(path);
 
   int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -131,28 +134,26 @@ std::optional<ElfDetails> InspectElf64(const std::string& path) {
     return std::nullopt;
   }
 
-  Elf64_Ehdr ehdr;
+  Ehdr ehdr;
   if (::pread(fd, &ehdr, sizeof(ehdr), 0) != sizeof(ehdr)) {
     ::close(fd);
     return std::nullopt;
   }
 
-  // Everything below reads Elf64 little-endian structures. A 32-bit or big-endian file
-  // gets its header fields from the wrong offsets, so refuse it here rather than
-  // reporting the garbage that comes out.
-  if (std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 || ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+  if (std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 || ehdr.e_ident[EI_CLASS] != ExpectedClass ||
       ehdr.e_ident[EI_DATA] != ELFDATA2LSB) {
     ::close(fd);
     return std::nullopt;
   }
 
-  if (ehdr.e_phnum == 0 || ehdr.e_phentsize != sizeof(Elf64_Phdr)) {
+  if (ehdr.e_phnum == 0 || ehdr.e_phentsize != sizeof(Phdr)) {
     ::close(fd);
     return std::nullopt;
   }
 
-  std::vector<Elf64_Phdr> phdrs(ehdr.e_phnum);
-  if (::pread(fd, phdrs.data(), sizeof(Elf64_Phdr) * ehdr.e_phnum, ehdr.e_phoff) != static_cast<ssize_t>(sizeof(Elf64_Phdr) * ehdr.e_phnum)) {
+  std::vector<Phdr> phdrs(ehdr.e_phnum);
+  if (::pread(fd, phdrs.data(), sizeof(Phdr) * ehdr.e_phnum, ehdr.e_phoff) !=
+      static_cast<ssize_t>(sizeof(Phdr) * ehdr.e_phnum)) {
     ::close(fd);
     return std::nullopt;
   }
@@ -163,10 +164,11 @@ std::optional<ElfDetails> InspectElf64(const std::string& path) {
 
   auto vaToFile = [&](uint64_t va) -> off_t {
     for (const auto& ph : phdrs) {
-      if (ph.p_vaddr <= va && (ph.p_vaddr + ph.p_memsz) > va) {
-        auto diff = va - ph.p_vaddr;
-        if (diff < ph.p_filesz) {
-          return ph.p_offset + diff;
+      if (static_cast<uint64_t>(ph.p_vaddr) <= va &&
+          (static_cast<uint64_t>(ph.p_vaddr) + static_cast<uint64_t>(ph.p_memsz)) > va) {
+        auto diff = va - static_cast<uint64_t>(ph.p_vaddr);
+        if (diff < static_cast<uint64_t>(ph.p_filesz)) {
+          return static_cast<off_t>(ph.p_offset + diff);
         }
       }
     }
@@ -194,9 +196,9 @@ std::optional<ElfDetails> InspectElf64(const std::string& path) {
     }
   }
 
-  if (dynamic_offset >= 0 && dynamic_size >= sizeof(Elf64_Dyn)) {
-    size_t dyn_count = dynamic_size / sizeof(Elf64_Dyn);
-    std::vector<Elf64_Dyn> dyns(dyn_count);
+  if (dynamic_offset >= 0 && dynamic_size >= sizeof(Dyn)) {
+    size_t dyn_count = dynamic_size / sizeof(Dyn);
+    std::vector<Dyn> dyns(dyn_count);
     if (::pread(fd, dyns.data(), dynamic_size, dynamic_offset) == static_cast<ssize_t>(dynamic_size)) {
       uint64_t strtab_va = 0;
       uint64_t strtab_sz = 0;
@@ -208,17 +210,17 @@ std::optional<ElfDetails> InspectElf64(const std::string& path) {
 
       for (const auto& dyn : dyns) {
         if (dyn.d_tag == DT_STRTAB) {
-          strtab_va = dyn.d_un.d_ptr;
+          strtab_va = static_cast<uint64_t>(dyn.d_un.d_ptr);
         } else if (dyn.d_tag == DT_STRSZ) {
-          strtab_sz = dyn.d_un.d_val;
+          strtab_sz = static_cast<uint64_t>(dyn.d_un.d_val);
         } else if (dyn.d_tag == DT_NEEDED) {
-          needed_offsets.push_back(dyn.d_un.d_val);
+          needed_offsets.push_back(static_cast<uint64_t>(dyn.d_un.d_val));
         } else if (dyn.d_tag == DT_RPATH) {
-          rpath_offsets.push_back(dyn.d_un.d_val);
+          rpath_offsets.push_back(static_cast<uint64_t>(dyn.d_un.d_val));
         } else if (dyn.d_tag == DT_RUNPATH) {
-          runpath_offsets.push_back(dyn.d_un.d_val);
+          runpath_offsets.push_back(static_cast<uint64_t>(dyn.d_un.d_val));
         } else if (dyn.d_tag == DT_SONAME) {
-          soname_offset = dyn.d_un.d_val;
+          soname_offset = static_cast<uint64_t>(dyn.d_un.d_val);
           has_soname = true;
         } else if (dyn.d_tag == DT_NULL) {
           break;
@@ -229,8 +231,6 @@ std::optional<ElfDetails> InspectElf64(const std::string& path) {
       if (strtab_offset >= 0 && strtab_sz > 0 && strtab_sz < 10 * 1024 * 1024) {
         std::vector<char> strtab(strtab_sz);
         if (::pread(fd, strtab.data(), strtab_sz, strtab_offset) == static_cast<ssize_t>(strtab_sz)) {
-          // A string table read off disk is not guaranteed to end in a NUL, and every
-          // read below is a C string walk from an attacker-supplied offset.
           strtab.back() = '\0';
           for (auto off : needed_offsets) {
             if (off < strtab_sz) {
@@ -259,12 +259,42 @@ std::optional<ElfDetails> InspectElf64(const std::string& path) {
   return details;
 }
 
+} // namespace
+
+std::optional<ElfDetails> InspectElf64(const std::string& path) {
+  return InspectElfTyped<Elf64_Ehdr, Elf64_Phdr, Elf64_Dyn, ELFCLASS64>(path);
+}
+
+std::optional<ElfDetails> InspectElf32(const std::string& path) {
+  return InspectElfTyped<Elf32_Ehdr, Elf32_Phdr, Elf32_Dyn, ELFCLASS32>(path);
+}
+
+std::optional<ElfDetails> InspectElf(const std::string& path) {
+  ProbeResult probe = ProbeFile(path);
+  if (probe.elf_class == ELFCLASS64) {
+    return InspectElf64(path);
+  }
+  if (probe.elf_class == ELFCLASS32) {
+    return InspectElf32(path);
+  }
+  return std::nullopt;
+}
+
+std::optional<ElfDetails> InspectTarget(const std::string& path) {
+  ProbeResult probe = ProbeFile(path);
+  if (!IsTargetBinary(probe)) {
+    return std::nullopt;
+  }
+  return InspectElf(path);
+}
+
 bool IsTargetBinary(const ProbeResult& probe) {
   const auto& backend = Backend::GetActiveBackend();
   if (backend.targetArch == Backend::TargetArch::AArch64) {
     return probe.kind == FileKind::AArch64_Exec || probe.kind == FileKind::AArch64_Dyn || probe.machine == EM_AARCH64;
   } else if (backend.targetArch == Backend::TargetArch::X86_64) {
-    return probe.machine == EM_X86_64 || probe.machine == EM_386 || probe.kind == FileKind::Foreign_X86_64;
+    return probe.machine == EM_X86_64 || probe.machine == EM_386 ||
+           probe.kind == FileKind::Foreign_X86_64 || probe.kind == FileKind::Foreign_X86_32;
   }
   return false;
 }

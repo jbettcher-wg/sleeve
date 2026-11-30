@@ -208,4 +208,28 @@ TEST_CASE("ElfInspect: the dynamic section gives up its search paths, not just i
     REQUIRE(any.has_value());
     CHECK(any->probe.machine == SleeveTest::kMachineX86_64);
   }
+
+  SECTION("32-bit x86 ELFCLASS32 objects parse cleanly and target fastppcx86") {
+    SleeveTest::DynamicElfSpec x86_32;
+    x86_32.machine = SleeveTest::kMachineI386;
+    x86_32.type = 2; // ET_EXEC
+    x86_32.needed = {"libc.so.6", "libGL.so.1"};
+    x86_32.runpath = {"$ORIGIN/linux32"};
+    auto p32 = home.Root() / "steam32";
+    SleeveTest::WriteDynamicElf32(p32, x86_32);
+
+    auto probe32 = ProbeFile(p32.string());
+    CHECK(probe32.kind == FileKind::Foreign_X86_32);
+    CHECK(probe32.elf_class == ELFCLASS32);
+    CHECK(probe32.machine == EM_386);
+    CHECK_FALSE(IsTargetBinary(probe32)); // under powerarm
+
+    REQUIRE(Sleeve::Backend::SetActiveBackend("fastppcx86"));
+    CHECK(IsTargetBinary(probe32));
+    auto d32 = InspectTarget(p32.string());
+    REQUIRE(d32.has_value());
+    CHECK(d32->needed_libs == std::vector<std::string> {"libc.so.6", "libGL.so.1"});
+    CHECK(d32->runpath == std::vector<std::string> {"$ORIGIN/linux32"});
+    REQUIRE(Sleeve::Backend::SetActiveBackend("powerarm"));
+  }
 }

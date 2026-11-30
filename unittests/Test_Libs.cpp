@@ -454,3 +454,53 @@ TEST_CASE("Libs: a record's rootfs, executable and env become the scan's inputs"
   CHECK(opt.layers.base == "/rootfs/vk");
   CHECK(opt.env.at("LD_LIBRARY_PATH") == "/opt/app/lib");
 }
+
+TEST_CASE("Libs: mixed 32/64-bit x86 apps resolve lib32 separately from 64-bit usr/lib",
+          "[sleeve][libs]") {
+  SleeveTest::ScopedTestHome home("libs-multilib-x86");
+  REQUIRE(Backend::SetActiveBackend("fastppcx86"));
+
+  fs::path base = home.Root() / "ArchLinux-x86_64-vk";
+  fs::path overlay = home.Root() / "ArchLinux-x86_64-vk-overlay";
+  std::error_code ec;
+  fs::create_directories(base / "usr/lib", ec);
+  fs::create_directories(base / "usr/lib32", ec);
+  fs::create_directories(base / "etc", ec);
+  fs::create_directories(overlay / "usr/lib", ec);
+  fs::create_directories(overlay / "usr/lib32", ec);
+  std::ofstream(base / "etc/ld.so.conf") << "/usr/lib32\n";
+
+  // 64-bit libX11 is present, 32-bit libX11 is missing, and 32-bit libvulkan is present.
+  SleeveTest::WriteFakeElf(base / "usr/lib/libX11.so.6", SleeveTest::kMachineX86_64);
+  SleeveTest::WriteFakeElf32(overlay / "usr/lib32/libvulkan.so.1", SleeveTest::kMachineI386);
+
+  fs::path steamDir = home.Root() / "Steam";
+  fs::create_directories(steamDir / "ubuntu12_32", ec);
+  fs::create_directories(steamDir / "ubuntu12_64", ec);
+  std::ofstream(steamDir / "steam.sh") << "#!/usr/bin/env bash\nexec ./ubuntu12_32/steam\n";
+
+  DynamicElfSpec helper64;
+  helper64.machine = SleeveTest::kMachineX86_64;
+  helper64.type = 2;
+  helper64.needed = {"libX11.so.6"};
+  SleeveTest::WriteDynamicElf(steamDir / "ubuntu12_64/steamwebhelper", helper64);
+
+  DynamicElfSpec client32;
+  client32.machine = SleeveTest::kMachineI386;
+  client32.type = 2;
+  client32.needed = {"libX11.so.6", "libvulkan.so.1"};
+  SleeveTest::WriteDynamicElf32(steamDir / "ubuntu12_32/steam", client32);
+
+  Libs::ScanOptions opt;
+  opt.exe_path = (steamDir / "steam.sh").string();
+  opt.app_dir = steamDir.string();
+  opt.layers = Libs::LayersFor(base.string());
+
+  auto scan = Libs::ScanApp(opt);
+  // 64-bit libX11.so.6 must NOT mask the missing 32-bit libX11.so.6 needed by steam!
+  REQUIRE(scan.unmet.size() == 1);
+  CHECK(scan.unmet[0].soname == "libX11.so.6");
+  CHECK(scan.unmet[0].needed_by == std::vector<std::string> {"steam"});
+
+  REQUIRE(Backend::SetActiveBackend("powerarm"));
+}

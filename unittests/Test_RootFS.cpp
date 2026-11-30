@@ -258,6 +258,14 @@ TEST_CASE("RootFS: the fetcher is driven, not reimplemented", "[sleeve][rootfs]"
     CHECK(overlay.args[1] == "overlay");
     CHECK(std::find(overlay.args.begin(), overlay.args.end(), "--force") != overlay.args.end());
   }
+
+  SECTION("fastppcx86 drives FEXRootFSFetcher") {
+    REQUIRE(Sleeve::Backend::SetActiveBackend("fastppcx86"));
+    RootFS::ProvisionOptions x86Opts;
+    auto x86Cmd = RootFS::BuildProvisionCommand(x86Opts);
+    CHECK(x86Cmd.args == std::vector<std::string> {"FEXRootFSFetcher", "build", "--manifest=vk", "-y"});
+    REQUIRE(Sleeve::Backend::SetActiveBackend("powerarm"));
+  }
 }
 
 TEST_CASE("RootFS: mirrors are configuration, not code", "[sleeve][rootfs]") {

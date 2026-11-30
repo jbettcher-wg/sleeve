@@ -246,16 +246,33 @@ int main(int argc, char** argv) {
     }
     std::string path = filteredArgs[1];
     std::string customName;
+    std::string explicitRootfs;
     for (size_t i = 2; i < filteredArgs.size(); ++i) {
       if (filteredArgs[i] == "--name" && i + 1 < filteredArgs.size()) {
         customName = filteredArgs[++i];
+      } else if (filteredArgs[i] == "--rootfs" && i + 1 < filteredArgs.size()) {
+        explicitRootfs = filteredArgs[++i];
+      } else if (filteredArgs[i].rfind("--rootfs=", 0) == 0) {
+        explicitRootfs = filteredArgs[i].substr(9);
       }
     }
 
     std::string defaultRootfs;
-    auto rfs = RootFS::DiscoverRootFSes();
-    if (!rfs.rootfses.empty()) {
-      defaultRootfs = rfs.rootfses[0].base_path;
+    if (!explicitRootfs.empty()) {
+      auto resolved = RootFS::ResolveRootFSName(explicitRootfs);
+      defaultRootfs = resolved.ok ? resolved.path : Paths::ExpandUser(explicitRootfs);
+    } else {
+      auto rfs = RootFS::DiscoverRootFSes();
+      const auto& backend = Backend::GetActiveBackend();
+      for (const auto& r : rfs.rootfses) {
+        if (r.name == backend.defaultRootfsDesktop) {
+          defaultRootfs = r.base_path;
+          break;
+        }
+      }
+      if (defaultRootfs.empty() && !rfs.rootfses.empty()) {
+        defaultRootfs = rfs.rootfses[0].base_path;
+      }
     }
 
     if (fs::is_directory(path)) {
@@ -318,6 +335,29 @@ int main(int argc, char** argv) {
           return 1;
         }
         std::cout << "Added binary app '" << rec.name << "' (shape: " << rec.shape << ")\n";
+        return 0;
+      }
+    }
+
+    // Fallback: match a package installed in a RootFS overlay (e.g. `sleeve add steam`).
+    std::string expandedPath = Paths::ExpandUser(path);
+    auto scanned = Scanner::RunScan({});
+    for (auto cand : scanned.apps) {
+      if (cand.shape == Shapes::ShapeType::Pacman &&
+          (cand.name == path || cand.pacman_package == path || cand.exe_path == expandedPath)) {
+        if (!customName.empty()) cand.name = customName;
+        if (!explicitRootfs.empty()) cand.rootfs_base = defaultRootfs;
+        if (!Record::IsValidAppName(cand.name)) {
+          std::cerr << "Error: '" << cand.name << "' is not usable as an app name; pass --name\n";
+          return 1;
+        }
+        auto rec = Record::CreateFromCandidate(cand, defaultRootfs);
+        if (!Record::SaveRecord(rec)) {
+          std::cerr << "Error: could not write record for '" << rec.name << "'\n";
+          return 1;
+        }
+        std::cout << "Added overlay package app '" << rec.name << "' (" << rec.title
+                  << ", rootfs: " << Paths::ContractUser(rec.rootfs) << ")\n";
         return 0;
       }
     }
@@ -614,6 +654,27 @@ int main(int argc, char** argv) {
     if (gen.has_appconfig) {
       std::cout << "Wrote AppConfig: " << gen.appconfig_path << "\n";
     }
+    return 0;
+  }
+
+  // 7b. REMOVE
+  if (cmd == "remove") {
+    if (filteredArgs.size() < 2) {
+      std::cerr << "Error: 'sleeve remove' requires app name\n";
+      return 1;
+    }
+    std::string name = filteredArgs[1];
+    auto rec = Record::LoadRecord(name);
+    if (!rec) {
+      std::cerr << "Error: no managed record named '" << name << "'\n";
+      return 1;
+    }
+    std::error_code ec;
+    for (const auto& [genPath, _] : rec->generated) {
+      fs::remove(genPath, ec);
+    }
+    Record::DeleteRecord(name);
+    std::cout << "Removed app '" << name << "' and its generated wrapper files\n";
     return 0;
   }
 

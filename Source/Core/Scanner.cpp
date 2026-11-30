@@ -158,6 +158,7 @@ static void ScanDirectoryRecursive(const std::string& rootDir, const ScanOptions
           stats.ppc64le_skipped++;
           break;
         case ElfInspect::FileKind::Foreign_X86_64:
+        case ElfInspect::FileKind::Foreign_X86_32:
           stats.x86_64_skipped++;
           break;
         default:

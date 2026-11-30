@@ -3,6 +3,7 @@
 #include "Paths.h"
 #include "Shapes.h"
 #include "ElfInspect.h"
+#include "Libs.h"
 #include "AppConfigWriter.h"
 #include "Backend.h"
 
@@ -123,7 +124,42 @@ GeneratedOutputs GenerateFiles(const Record::AppRecord& r) {
   }
 
   std::string exePath = r.GetResolvedExePath();
-  std::string exeQuoted = ShellQuotePath(exePath);
+  std::string launchTarget = exePath;
+  bool invokeViaBackendEmulator = false;
+
+  if (!r.rootfs.empty()) {
+    std::string expandedRootfs = Paths::ExpandUser(r.rootfs);
+    while (expandedRootfs.size() > 1 && expandedRootfs.back() == '/') expandedRootfs.pop_back();
+    std::string expandedExe = Paths::ExpandUser(exePath);
+    std::string overlayPrefix = expandedRootfs + "-overlay/";
+    std::string basePrefix = expandedRootfs + "/";
+    std::string guestSubpath;
+    if (expandedExe.rfind(overlayPrefix, 0) == 0) {
+      guestSubpath = expandedExe.substr(expandedRootfs.size() + 8); // keep leading '/'
+    } else if (expandedExe.rfind(basePrefix, 0) == 0) {
+      guestSubpath = expandedExe.substr(expandedRootfs.size());
+    }
+    if (!guestSubpath.empty()) {
+      auto resolved = Libs::ResolveGuestPath(Libs::LayersFor(expandedRootfs), guestSubpath);
+      if ((resolved.layer == Libs::Layer::Overlay || resolved.layer == Libs::Layer::Base) &&
+          ElfInspect::ProbeFile(resolved.host_path).kind == ElfInspect::FileKind::NotElf) {
+        // A non-ELF entrypoint inside the guest rootfs/overlay (e.g. /usr/bin/steam)
+        // is a guest shell script whose interpreter and paths live inside the guest
+        // layer stack; running it directly on the host would invoke host /bin/sh
+        // without the guest overlay mounted.
+        launchTarget = guestSubpath;
+        invokeViaBackendEmulator = true;
+      }
+    } else if (fs::path(expandedExe).filename() == "steam.sh") {
+      std::error_code ec;
+      if (fs::exists(expandedExe, ec) &&
+          ElfInspect::ProbeFile(expandedExe).kind == ElfInspect::FileKind::NotElf) {
+        invokeViaBackendEmulator = true;
+      }
+    }
+  }
+
+  std::string exeQuoted = ShellQuotePath(launchTarget);
 
   if (r.cwd == "install" && !r.source.dir.empty()) {
     ss << "cd " << ShellQuotePath(r.source.dir) << " && ";
@@ -132,6 +168,8 @@ GeneratedOutputs GenerateFiles(const Record::AppRecord& r) {
   ss << "exec ";
   if (r.emulator.has_value() && !r.emulator->empty()) {
     ss << ShellQuotePath(*r.emulator) << " " << exeQuoted;
+  } else if (invokeViaBackendEmulator) {
+    ss << backend.emulatorBin << " " << exeQuoted;
   } else {
     ss << exeQuoted;
   }

@@ -15,6 +15,7 @@ enum class FileKind {
   AArch64_Dyn,      // PIE executable or shared library
   Foreign_PPC64LE,
   Foreign_X86_64,
+  Foreign_X86_32,
   Foreign_Other,
   AppImage,
   DebArchive,
@@ -23,6 +24,7 @@ enum class FileKind {
 
 struct ProbeResult {
   FileKind kind {FileKind::Unknown};
+  uint8_t elf_class {0};
   uint16_t machine {0};
   uint16_t type {0};
   bool has_interp {false};
@@ -58,6 +60,8 @@ std::optional<ElfDetails> InspectTarget(const std::string& path);
 // The same parse without the architecture gate. The dependency walk needs it: a library
 // found in the rootfs is read for its own DT_NEEDED whatever its e_machine turns out to
 // be, and reporting the machine is the point when it turns out to be the wrong one.
+std::optional<ElfDetails> InspectElf(const std::string& path);
 std::optional<ElfDetails> InspectElf64(const std::string& path);
+std::optional<ElfDetails> InspectElf32(const std::string& path);
 
 } // namespace Sleeve::ElfInspect

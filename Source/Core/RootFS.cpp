@@ -150,6 +150,12 @@ static std::string ReadConfigJsonDefaultRootFS() {
   return val ? std::string(val) : "";
 }
 
+static bool IsSupportedRootFSMachine(uint16_t machine, const Backend::BackendSpec& backend) {
+  if (machine == backend.elfMachine) return true;
+  if (backend.targetArch == Backend::TargetArch::X86_64 && machine == 3 /* EM_386 */) return true;
+  return false;
+}
+
 DiscoveryResult DiscoverRootFSes() {
   DiscoveryResult result;
 
@@ -220,7 +226,7 @@ DiscoveryResult DiscoverRootFSes() {
       // Verify rather than infer from the directory it sits in: a tree whose own
       // userspace is the wrong machine is not a rootfs this backend can run.
       uint16_t machine = DetectRootFSMachine(fullPath);
-      if (machine != 0 && machine != backend.elfMachine) continue;
+      if (machine != 0 && !IsSupportedRootFSMachine(machine, backend)) continue;
 
       seenBases.insert(baseName);
 
@@ -229,7 +235,7 @@ DiscoveryResult DiscoverRootFSes() {
       info.base_path = fullPath;
       info.base_size_bytes = CalculateDirSize(fullPath);
       info.elf_machine = machine;
-      info.arch_verified = (machine == backend.elfMachine);
+      info.arch_verified = IsSupportedRootFSMachine(machine, backend);
 
       std::string overlayPath = sDir + "/" + baseName + "-overlay";
       if (fs::exists(overlayPath, ec) && fs::is_directory(overlayPath, ec)) {
@@ -308,7 +314,7 @@ ResolvedRootFS ResolveRootFSName(const std::string& nameOrPath) {
   std::error_code ec;
   if (expanded.find('/') != std::string::npos && fs::exists(expanded, ec)) {
     uint16_t machine = DetectRootFSMachine(expanded);
-    if (machine != 0 && machine != backend.elfMachine) {
+    if (machine != 0 && !IsSupportedRootFSMachine(machine, backend)) {
       res.error = expanded + " is a " + std::to_string(machine) +
                   "-machine tree; " + backend.displayName + " runs machine " +
                   std::to_string(backend.elfMachine) + " guests";
@@ -341,7 +347,7 @@ namespace {
 // and reimplements none of it.
 std::string FetcherBinary() {
   const auto& backend = Backend::GetActiveBackend();
-  return backend.displayName + "RootFSFetcher";
+  return backend.emulatorBin + "RootFSFetcher";
 }
 
 // The overlay directory the emulator would pick up for a base: "<base>-overlay" when it
@@ -406,7 +412,7 @@ ReadinessReport CheckReadiness(const std::string& nameOrPath) {
 
   report.rootfs_path = resolved.path;
   report.elf_machine = DetectRootFSMachine(resolved.path);
-  if (report.elf_machine != 0 && report.elf_machine != backend.elfMachine) {
+  if (report.elf_machine != 0 && !IsSupportedRootFSMachine(report.elf_machine, backend)) {
     report.state = Readiness::WrongArch;
     report.summary = resolved.path + " reports ELF machine " + std::to_string(report.elf_machine) +
                      ", not the " + std::to_string(backend.elfMachine) + " " + backend.displayName +

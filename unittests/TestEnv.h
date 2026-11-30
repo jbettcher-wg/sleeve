@@ -95,7 +95,35 @@ inline void WriteFakeElf(const fs::path& path, uint16_t machine, uint16_t type =
 
 constexpr uint16_t kMachineAArch64 = 183;
 constexpr uint16_t kMachineX86_64 = 62;
+constexpr uint16_t kMachineI386 = 3;
 constexpr uint16_t kMachinePPC64 = 21;
+
+inline void WriteFakeElf32(const fs::path& path, uint16_t machine = kMachineI386, uint16_t type = 2 /* ET_EXEC */) {
+  std::error_code ec;
+  fs::create_directories(path.parent_path(), ec);
+
+  unsigned char hdr[52] = {};
+  hdr[0] = 0x7f;
+  hdr[1] = 'E';
+  hdr[2] = 'L';
+  hdr[3] = 'F';
+  hdr[4] = 1; // ELFCLASS32
+  hdr[5] = 1; // ELFDATA2LSB
+  hdr[6] = 1; // EV_CURRENT
+  hdr[16] = static_cast<unsigned char>(type & 0xff);
+  hdr[17] = static_cast<unsigned char>((type >> 8) & 0xff);
+  hdr[18] = static_cast<unsigned char>(machine & 0xff);
+  hdr[19] = static_cast<unsigned char>((machine >> 8) & 0xff);
+
+  std::ofstream f(path, std::ios::binary | std::ios::trunc);
+  f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+  f.close();
+
+  fs::permissions(path,
+                  fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
+                      fs::perms::others_read | fs::perms::others_exec,
+                  ec);
+}
 
 // A real, if minimal, ELF64 shared object: one PT_LOAD covering the whole file so that
 // virtual addresses map straight to file offsets, one PT_DYNAMIC, and a string table.
@@ -205,6 +233,107 @@ inline void WriteDynamicElf(const fs::path& path, const DynamicElfSpec& spec) {
     put64(at, static_cast<uint64_t>(entry.tag));
     put64(at + 8, entry.value);
     at += 16;
+  }
+  std::copy(strtab.begin(), strtab.end(), image.begin() + strOffset);
+
+  std::ofstream f(path, std::ios::binary | std::ios::trunc);
+  f.write(reinterpret_cast<const char*>(image.data()), static_cast<std::streamsize>(image.size()));
+  f.close();
+
+  fs::permissions(path,
+                  fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
+                      fs::perms::others_read | fs::perms::others_exec,
+                  ec);
+}
+
+inline void WriteDynamicElf32(const fs::path& path, const DynamicElfSpec& spec) {
+  std::error_code ec;
+  fs::create_directories(path.parent_path(), ec);
+
+  auto join = [](const std::vector<std::string>& parts) {
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) out += (i ? ":" : "") + parts[i];
+    return out;
+  };
+
+  std::string strtab(1, '\0');
+  auto intern = [&strtab](const std::string& value) {
+    uint32_t offset = static_cast<uint32_t>(strtab.size());
+    strtab += value;
+    strtab.push_back('\0');
+    return offset;
+  };
+
+  struct Entry32 {
+    int32_t tag;
+    uint32_t value;
+  };
+  std::vector<Entry32> dynamic;
+  for (const auto& n : spec.needed) dynamic.push_back({1 /* DT_NEEDED */, intern(n)});
+  if (!spec.soname.empty()) dynamic.push_back({14 /* DT_SONAME */, intern(spec.soname)});
+  if (!spec.rpath.empty()) dynamic.push_back({15 /* DT_RPATH */, intern(join(spec.rpath))});
+  if (!spec.runpath.empty()) dynamic.push_back({29 /* DT_RUNPATH */, intern(join(spec.runpath))});
+
+  constexpr uint32_t kEhdrSize = 52;
+  constexpr uint32_t kPhdrSize = 32;
+  constexpr uint32_t kPhdrCount = 2;
+  const uint32_t dynOffset = kEhdrSize + kPhdrSize * kPhdrCount;
+  const uint32_t dynCount = static_cast<uint32_t>(dynamic.size() + 3);
+  const uint32_t dynSize = dynCount * 8;
+  const uint32_t strOffset = dynOffset + dynSize;
+  const uint32_t total = strOffset + static_cast<uint32_t>(strtab.size());
+
+  dynamic.push_back({5 /* DT_STRTAB */, strOffset});
+  dynamic.push_back({10 /* DT_STRSZ */, static_cast<uint32_t>(strtab.size())});
+  dynamic.push_back({0 /* DT_NULL */, 0});
+
+  std::vector<unsigned char> image(total, 0);
+  auto put16 = [&image](size_t at, uint16_t v) {
+    image[at] = static_cast<unsigned char>(v & 0xff);
+    image[at + 1] = static_cast<unsigned char>((v >> 8) & 0xff);
+  };
+  auto put32 = [&image](size_t at, uint32_t v) {
+    for (int i = 0; i < 4; ++i) image[at + i] = static_cast<unsigned char>((v >> (8 * i)) & 0xff);
+  };
+
+  image[0] = 0x7f;
+  image[1] = 'E';
+  image[2] = 'L';
+  image[3] = 'F';
+  image[4] = 1; // ELFCLASS32
+  image[5] = 1; // ELFDATA2LSB
+  image[6] = 1; // EV_CURRENT
+  put16(16, spec.type);
+  put16(18, spec.machine);
+  put32(20, 1);                                 // e_version
+  put32(28, kEhdrSize);                         // e_phoff
+  put16(40, static_cast<uint16_t>(kEhdrSize));  // e_ehsize
+  put16(42, static_cast<uint16_t>(kPhdrSize));  // e_phentsize
+  put16(44, static_cast<uint16_t>(kPhdrCount)); // e_phnum
+
+  size_t ph = kEhdrSize;
+  put32(ph + 0, 1);     // PT_LOAD
+  put32(ph + 4, 0);     // p_offset
+  put32(ph + 8, 0);     // p_vaddr
+  put32(ph + 12, 0);    // p_paddr
+  put32(ph + 16, total);// p_filesz
+  put32(ph + 20, total);// p_memsz
+  put32(ph + 24, 5);    // PF_R | PF_X
+
+  ph = kEhdrSize + kPhdrSize;
+  put32(ph + 0, 2);       // PT_DYNAMIC
+  put32(ph + 4, dynOffset);
+  put32(ph + 8, dynOffset);
+  put32(ph + 12, dynOffset);
+  put32(ph + 16, dynSize);
+  put32(ph + 20, dynSize);
+  put32(ph + 24, 6);      // PF_R | PF_W
+
+  size_t at = dynOffset;
+  for (const auto& entry : dynamic) {
+    put32(at, static_cast<uint32_t>(entry.tag));
+    put32(at + 4, entry.value);
+    at += 8;
   }
   std::copy(strtab.begin(), strtab.end(), image.begin() + strOffset);
 

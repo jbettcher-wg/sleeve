@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <catch2/catch_test_macros.hpp>
+#include "Backend.h"
 #include "Generate.h"
 #include "Record.h"
 #include "TestEnv.h"
@@ -142,4 +143,34 @@ TEST_CASE("Generate: Paths with spaces survive the launcher and the desktop entr
     CHECK(spacedOut.desktop_content.find("Exec=\"") != std::string::npos);
     CHECK(spacedOut.desktop_content.find("/my app\" %F") != std::string::npos);
   }
+}
+
+TEST_CASE("Generate: Guest overlay shell script entrypoints run via backend emulator", "[sleeve][generate]") {
+  SleeveTest::ScopedTestHome home("generate-overlay-script");
+  REQUIRE(Backend::SetActiveBackend("fastppcx86"));
+
+  fs::path base = home.Root() / ".local/share/fex-emu/RootFS/ArchLinux-x86_64-vk";
+  fs::path overlay = home.Root() / ".local/share/fex-emu/RootFS/ArchLinux-x86_64-vk-overlay";
+  std::error_code ec;
+  fs::create_directories(base / "usr/bin", ec);
+  fs::create_directories(overlay / "usr/bin", ec);
+  fs::create_directories(overlay / "usr/lib/steam", ec);
+  std::ofstream(overlay / "usr/lib/steam/steam") << "#!/usr/bin/env bash\nexec /usr/lib/steam/ubuntu12_32/steam \"$@\"\n";
+  // Absolute guest symlink inside overlay, matching Arch's steam package layout.
+  fs::create_symlink("/usr/lib/steam/steam", overlay / "usr/bin/steam-runtime", ec);
+
+  Record::AppRecord r;
+  r.name = "steam";
+  r.title = "Steam";
+  r.shape = "pacman";
+  r.source.kind = "pacman";
+  r.source.pacman_package = "steam";
+  r.rootfs = base.string();
+  r.exe = (overlay / "usr/bin/steam-runtime").string();
+  r.args = {"-tcp"};
+
+  auto out = Generate::GenerateFiles(r);
+  CHECK(out.launcher_content.find("exec FEX \"/usr/bin/steam-runtime\" -tcp \"$@\"") != std::string::npos);
+
+  REQUIRE(Backend::SetActiveBackend("powerarm"));
 }

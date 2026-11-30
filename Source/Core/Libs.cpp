@@ -158,8 +158,9 @@ WalkHit WalkLayers(const std::string& overlay, const std::string& base, const st
 // $ORIGIN, $LIB and $PLATFORM, expanded the way the guest loader would for an object
 // sitting at `objectGuestDir`. An unexpanded token would otherwise be searched for
 // literally and every $ORIGIN-relative dependency would read as missing.
-std::string ExpandDynamicTokens(const std::string& dir, const std::string& objectGuestDir) {
+std::string ExpandDynamicTokens(const std::string& dir, const std::string& objectGuestDir, uint8_t elfClass) {
   const auto& backend = Backend::GetActiveBackend();
+  const bool is32 = (elfClass == ELFCLASS32);
   struct Token {
     const char* braced;
     const char* bare;
@@ -167,8 +168,8 @@ std::string ExpandDynamicTokens(const std::string& dir, const std::string& objec
   };
   const Token tokens[] = {
     {"${ORIGIN}", "$ORIGIN", objectGuestDir},
-    {"${LIB}", "$LIB", "lib"},
-    {"${PLATFORM}", "$PLATFORM", backend.archName == "arm64" ? "aarch64" : "x86_64"},
+    {"${LIB}", "$LIB", is32 ? "lib32" : "lib"},
+    {"${PLATFORM}", "$PLATFORM", backend.archName == "arm64" ? "aarch64" : (is32 ? "i686" : "x86_64")},
   };
 
   std::string out = dir;
@@ -411,7 +412,7 @@ ScanResult ScanApp(const ScanOptions& options) {
   }
   if (options.layers.overlay.empty()) {
     result.notes.push_back("this rootfs has no overlay, so there is nowhere for guest pacman to "
-                           "install into; build one with POWERarmRootFSFetcher");
+                           "install into; build one with " + backend.emulatorBin + "RootFSFetcher");
   }
 
   // --- The objects to read: the executable, plus every guest-architecture ELF shipped
@@ -429,10 +430,7 @@ ScanResult ScanApp(const ScanOptions& options) {
       if (!ec && iter->is_regular_file(entryEc) && !entryEc) {
         ++result.files_probed;
         auto probe = ElfInspect::ProbeFile(iter->path().string());
-        if (probe.machine == backend.elfMachine &&
-            (probe.kind == ElfInspect::FileKind::AArch64_Dyn ||
-             probe.kind == ElfInspect::FileKind::AArch64_Exec || probe.type == ET_DYN ||
-             probe.type == ET_EXEC)) {
+        if (ElfInspect::IsTargetBinary(probe) && (probe.type == ET_DYN || probe.type == ET_EXEC)) {
           AppendUnique(roots, iter->path().string());
         }
       }
@@ -449,20 +447,31 @@ ScanResult ScanApp(const ScanOptions& options) {
   auto envIt = options.env.find("LD_LIBRARY_PATH");
   if (envIt != options.env.end()) ldLibraryPath = SplitColonList(envIt->second);
 
-  std::vector<std::string> tailDirs = confDirs;
-  for (const char* d : kDefaultLibDirs) AppendUnique(tailDirs, d);
+  std::vector<std::string> tailDirs64 = confDirs;
+  for (const char* d : kDefaultLibDirs) AppendUnique(tailDirs64, d);
+
+  std::vector<std::string> tailDirs32;
+  for (const char* d : {"/usr/lib32", "/lib32", "/usr/lib/i386-linux-gnu", "/lib/i386-linux-gnu"}) {
+    AppendUnique(tailDirs32, d);
+  }
+  for (const auto& d : confDirs) AppendUnique(tailDirs32, d);
+  for (const char* d : {"/lib", "/usr/lib"}) AppendUnique(tailDirs32, d);
+
   for (const auto& d : ldLibraryPath) AppendUnique(result.search_dirs, d);
-  for (const auto& d : tailDirs) AppendUnique(result.search_dirs, d);
+  for (const auto& d : tailDirs64) AppendUnique(result.search_dirs, d);
 
   // --- Walk the closure.
   std::map<std::string, Object> objects;  // guest path -> object
-  std::map<std::string, SonameStatus> statuses;
+  std::map<std::pair<std::string, uint16_t>, SonameStatus> statuses;
   std::deque<std::string> queue; // guest paths still to read
+  bool saw32BitObject = false;
 
   auto adoptObject = [&](const std::string& guestPath, const std::string& hostPath) -> bool {
     if (objects.count(guestPath)) return true;
-    auto details = ElfInspect::InspectElf64(hostPath);
-    if (!details) return false;
+    if (objects.size() >= options.max_objects) return false;
+    auto details = ElfInspect::InspectElf(hostPath);
+    if (!details || !ElfInspect::IsTargetBinary(details->probe)) return false;
+    if (details->probe.elf_class == ELFCLASS32) saw32BitObject = true;
     Object obj;
     obj.guest_path = guestPath;
     obj.host_path = hostPath;
@@ -492,6 +501,10 @@ ScanResult ScanApp(const ScanOptions& options) {
                            " ELF object");
     return result;
   }
+  if (saw32BitObject) {
+    AppendUnique(result.search_dirs, "/usr/lib32");
+    AppendUnique(result.search_dirs, "/lib32");
+  }
   if (mainGuest != options.exe_path) {
     // Almost every bundled application is launched through a shell script; the ELF
     // objects beside it are what actually carry the dependencies.
@@ -507,26 +520,31 @@ ScanResult ScanApp(const ScanOptions& options) {
   if (mainObject.details.runpath.empty()) mainRpath = mainObject.details.rpath;
   std::string mainGuestDir = fs::path(mainObject.guest_path).parent_path().string();
 
-  while (!queue.empty() && objects.size() < options.max_objects) {
+  while (!queue.empty()) {
     std::string guestPath = queue.front();
     queue.pop_front();
     const Object& obj = objects.at(guestPath);
     std::string objGuestDir = fs::path(obj.guest_path).parent_path().string();
+    const uint8_t objClass = obj.details.probe.elf_class;
+    const uint16_t objMachine = obj.details.probe.machine;
+    const auto& objTailDirs = (objClass == ELFCLASS32) ? tailDirs32 : tailDirs64;
 
     // glibc's order, with the parts that exist here: DT_RPATH (only when the object has
     // no DT_RUNPATH), LD_LIBRARY_PATH, DT_RUNPATH, then the configured and default
     // directories.
     std::vector<std::string> dirs;
     if (obj.details.runpath.empty()) {
-      for (const auto& d : obj.details.rpath) AppendUnique(dirs, ExpandDynamicTokens(d, objGuestDir));
-      for (const auto& d : mainRpath) AppendUnique(dirs, ExpandDynamicTokens(d, mainGuestDir));
+      for (const auto& d : obj.details.rpath) AppendUnique(dirs, ExpandDynamicTokens(d, objGuestDir, objClass));
+      if (objMachine == mainObject.details.probe.machine) {
+        for (const auto& d : mainRpath) AppendUnique(dirs, ExpandDynamicTokens(d, mainGuestDir, objClass));
+      }
     }
-    for (const auto& d : ldLibraryPath) AppendUnique(dirs, ExpandDynamicTokens(d, objGuestDir));
-    for (const auto& d : obj.details.runpath) AppendUnique(dirs, ExpandDynamicTokens(d, objGuestDir));
-    for (const auto& d : tailDirs) AppendUnique(dirs, d);
+    for (const auto& d : ldLibraryPath) AppendUnique(dirs, ExpandDynamicTokens(d, objGuestDir, objClass));
+    for (const auto& d : obj.details.runpath) AppendUnique(dirs, ExpandDynamicTokens(d, objGuestDir, objClass));
+    for (const auto& d : objTailDirs) AppendUnique(dirs, d);
 
     for (const auto& soname : obj.details.needed_libs) {
-      auto& status = statuses[soname];
+      auto& status = statuses[{soname, objMachine}];
       if (status.soname.empty()) {
         status.soname = soname;
         status.discovered_by = "static";
@@ -537,7 +555,7 @@ ScanResult ScanApp(const ScanOptions& options) {
           status.needed_by.push_back(who);
         }
       }
-      if (status.layer != Layer::None) continue; // already resolved through another object
+      if (status.layer != Layer::None) continue; // already resolved through another object of this class
 
       // A name with a slash in it is used as a path and never searched for.
       std::vector<std::string> candidates;
@@ -550,12 +568,12 @@ ScanResult ScanApp(const ScanOptions& options) {
       for (const auto& candidate : candidates) {
         auto res = ResolveGuestPath(options.layers, candidate);
         if (res.layer == Layer::None) continue;
-        // Anything but the guest architecture is not a hit: the loader rejects it and
-        // carries on searching, so it must not stop the search here either.
-        bool right = (res.machine == backend.elfMachine);
+        // Anything but the requesting object's ELF machine is not a hit: a 64-bit .so
+        // cannot satisfy a 32-bit DT_NEEDED, nor vice versa.
+        bool right = (res.machine == objMachine);
         if (!right && status.host_path.empty()) {
           // Remember the near miss; it is the difference between "nothing has it" and
-          // "only the host has it, and the host's copy is the wrong architecture".
+          // "only the host/other multilib slice has it, and it is the wrong architecture".
           status.layer = Layer::None;
           status.host_path = res.host_path;
           status.machine = res.machine;
@@ -588,30 +606,36 @@ ScanResult ScanApp(const ScanOptions& options) {
   // --- The dlopen half: sonames an actual run named. Static analysis cannot see a
   // dlopen, and that is how most of Electron's optional pieces load.
   size_t staleRunNames = 0;
+  const uint16_t runMachine = mainObject.details.probe.machine;
+  const auto& runTailDirs = (mainObject.details.probe.elf_class == ELFCLASS32) ? tailDirs32 : tailDirs64;
   for (const auto& soname : options.run_sonames) {
-    auto it = statuses.find(soname);
-    if (it != statuses.end()) {
-      // A run named something this pass resolves. The likeliest reason is that the run
-      // is older than the install that fixed it, so the layer that has it wins: a stale
-      // log must not put a library back on the missing list.
-      if (it->second.satisfied) ++staleRunNames;
+    bool knownAny = false;
+    bool satisfiedAny = false;
+    for (const auto& [key, existing] : statuses) {
+      if (key.first == soname) {
+        knownAny = true;
+        if (existing.satisfied) satisfiedAny = true;
+      }
+    }
+    if (knownAny) {
+      if (satisfiedAny) ++staleRunNames;
       continue;
     }
     SonameStatus status;
     status.soname = soname;
     status.discovered_by = "run";
-    for (const auto& d : tailDirs) {
+    for (const auto& d : runTailDirs) {
       auto res = ResolveGuestPath(options.layers, d + "/" + soname);
       if (res.layer == Layer::None) continue;
       status.host_path = res.host_path;
       status.machine = res.machine;
-      if (res.machine == backend.elfMachine) {
+      if (res.machine == runMachine) {
         status.layer = res.layer;
         status.satisfied = true;
+        break;
       }
-      break;
     }
-    statuses.emplace(soname, std::move(status));
+    statuses.emplace(std::make_pair(soname, runMachine), std::move(status));
   }
   if (staleRunNames > 0) {
     result.notes.push_back(std::to_string(staleRunNames) +
@@ -619,7 +643,7 @@ ScanResult ScanApp(const ScanOptions& options) {
                            "predates whatever fixed them and they are not reported as unmet");
   }
 
-  for (auto& [name, status] : statuses) {
+  for (auto& [key, status] : statuses) {
     result.all.push_back(status);
     if (!status.satisfied) result.unmet.push_back(status);
   }
