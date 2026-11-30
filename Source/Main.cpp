@@ -201,9 +201,15 @@ int main(int argc, char** argv) {
       for (const auto& origin : originOrder) {
         std::cout << "  " << Paths::ContractUser(origin) << ":\n";
         for (const auto* a : byOrigin[origin]) {
-          std::cout << "    • " << std::left << std::setw(16) << a->name
-                    << std::setw(28) << a->title
-                    << std::setw(12) << Shapes::ShapeToString(a->shape)
+          auto padCol = [](const std::string& s, size_t width) {
+            if (s.size() + 2 <= width) {
+              return s + std::string(width - s.size(), ' ');
+            }
+            return s + "  ";
+          };
+          std::cout << "    • " << padCol(a->name, 18)
+                    << padCol(a->title, 28)
+                    << padCol(Shapes::ShapeToString(a->shape), 12)
                     << Paths::ContractUser(a->exe_path) << "\n";
         }
       }
@@ -261,6 +267,12 @@ int main(int argc, char** argv) {
       for (const auto& entry : fs::recursive_directory_iterator(path, fs::directory_options::skip_permission_denied, walkEc)) {
         std::error_code ec;
         if (!entry.is_regular_file(ec) || ec) continue;
+        std::string fname = entry.path().filename().string();
+        if (fname.find("CMakeDetermineCompilerABI") != std::string::npos ||
+            (fname.size() >= 3 && fname.compare(fname.size() - 3, 3, ".so") == 0) ||
+            fname.find(".so.") != std::string::npos) {
+          continue;
+        }
         auto probe = ElfInspect::ProbeFile(entry.path().string());
         if (ElfInspect::IsTargetBinary(probe)) {
           binaries.push_back(entry.path().string());
@@ -460,6 +472,9 @@ int main(int argc, char** argv) {
       } else if (key == "stats") {
         rec->appconfig["ProfileStats"] = (val == "on" || val == "1" || val == "true") ? "1" : "0";
         std::cout << "Set ProfileStats = " << rec->appconfig["ProfileStats"] << "\n";
+      } else if (key == "hostshell") {
+        rec->appconfig["HostShell"] = (val == "on" || val == "1" || val == "true") ? "1" : "0";
+        std::cout << "Set HostShell = " << rec->appconfig["HostShell"] << "\n";
       } else if (key == "mangohud") {
         rec->mangohud.enabled = (val == "on" || val == "1" || val == "true");
         std::cout << "Set mangohud = " << (rec->mangohud.enabled ? "on" : "off") << "\n";

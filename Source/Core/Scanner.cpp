@@ -24,7 +24,47 @@ static bool IsPruned(const std::string& name, const std::set<std::string>& prune
   return false;
 }
 
+static bool IsSharedLibraryOrObjectName(const std::string& filename) {
+  if (filename.size() >= 3 && filename.compare(filename.size() - 3, 3, ".so") == 0) {
+    return true;
+  }
+  if (filename.find(".so.") != std::string::npos) {
+    return true;
+  }
+  if (filename.size() >= 2 &&
+      (filename.compare(filename.size() - 2, 2, ".o") == 0 ||
+       filename.compare(filename.size() - 2, 2, ".a") == 0)) {
+    return true;
+  }
+  return false;
+}
+
+static std::set<std::string> LoadHostPacmanOptRoots() {
+  std::set<std::string> owned;
+  std::error_code ec;
+  const std::string pacmanLocal = "/var/lib/pacman/local";
+  if (!fs::exists(pacmanLocal, ec)) return owned;
+
+  for (const auto& entry : fs::directory_iterator(pacmanLocal, ec)) {
+    if (!entry.is_directory(ec)) continue;
+    std::ifstream f(entry.path() / "files");
+    if (!f.is_open()) continue;
+    std::string line;
+    while (std::getline(f, line)) {
+      if (line.rfind("opt/", 0) == 0) {
+        size_t slash = line.find('/', 4);
+        std::string top = (slash == std::string::npos) ? line.substr(4) : line.substr(4, slash - 4);
+        if (!top.empty()) {
+          owned.insert("/opt/" + top);
+        }
+      }
+    }
+  }
+  return owned;
+}
+
 static void ScanDirectoryRecursive(const std::string& rootDir, const ScanOptions& options,
+                                   const std::set<std::string>& hostOwnedOptRoots,
                                    std::map<std::string, std::vector<std::string>>& dirToAArch64Binaries,
                                    std::map<std::string, std::string>& binaryToOrigin,
                                    std::vector<std::pair<std::string, ElfInspect::ElfDetails>>& loneBinaries,
@@ -52,7 +92,9 @@ static void ScanDirectoryRecursive(const std::string& rootDir, const ScanOptions
     std::string filename = entry.path().filename().string();
 
     if (entry.is_directory(ec)) {
-      if (IsPruned(filename, options.prune_names) || (iter.depth() > 0 && fs::exists(entry.path() / ".git", ec))) {
+      if (IsPruned(filename, options.prune_names) ||
+          hostOwnedOptRoots.count(entry.path().string()) ||
+          (iter.depth() > 0 && fs::exists(entry.path() / ".git", ec))) {
         stats.dirs_pruned++;
         iter.disable_recursion_pending();
       }
@@ -81,6 +123,12 @@ static void ScanDirectoryRecursive(const std::string& rootDir, const ScanOptions
       continue;
     }
 
+    if (IsSharedLibraryOrObjectName(filename)) {
+      stats.other_skipped++;
+      iter.increment(ec);
+      continue;
+    }
+
     // Probe file
     std::string pathStr = entry.path().string();
     stats.files_probed++;
@@ -96,7 +144,12 @@ static void ScanDirectoryRecursive(const std::string& rootDir, const ScanOptions
         det.file_size = fs::file_size(entry.path(), ec);
       }
       std::string parentDir = entry.path().parent_path().string();
-      dirToAArch64Binaries[parentDir].push_back(pathStr);
+      bool isAppImage = (filename.size() > 9 &&
+                         (filename.rfind(".AppImage") == filename.size() - 9 ||
+                          filename.rfind(".appimage") == filename.size() - 9));
+      if (!isAppImage && parentDir != rootDir) {
+        dirToAArch64Binaries[parentDir].push_back(pathStr);
+      }
       binaryToOrigin[pathStr] = rootDir;
       loneBinaries.push_back({pathStr, det});
     } else {
@@ -291,22 +344,31 @@ ScanResult RunScan(const ScanOptions& options) {
   std::map<std::string, std::vector<std::string>> dirToBinaries;
   std::map<std::string, std::string> binaryToOrigin;
   std::vector<std::pair<std::string, ElfInspect::ElfDetails>> loneBinaries;
+  const std::set<std::string> emptyOptRoots;
+  const std::set<std::string> hostOwnedOptRoots = result.explicit_dirs ? emptyOptRoots : LoadHostPacmanOptRoots();
 
   for (const auto& d : opts.search_dirs) {
     std::string expanded = Paths::ExpandUser(d);
     result.searched_dirs.push_back(expanded);
-    ScanDirectoryRecursive(expanded, opts, dirToBinaries, binaryToOrigin, loneBinaries, result.stats);
+    const auto& optFilter = (expanded == "/opt") ? hostOwnedOptRoots : emptyOptRoots;
+    ScanDirectoryRecursive(expanded, opts, optFilter, dirToBinaries, binaryToOrigin, loneBinaries, result.stats);
   }
 
   // Collapse subdirectories into application root directories
   // E.g., ~/Development/vscode-arm64/1.138.0/bin and ~/Development/vscode-arm64/1.138.0
   std::map<std::string, std::vector<std::string>> appDirs;
+  std::map<std::string, std::vector<std::string>> appDirRawBins;
   std::map<std::string, std::string> appRootVersionedPath;
   for (const auto& [dir, bins] : dirToBinaries) {
     std::string appRoot = dir;
-    // Check if dir ends in /bin or /bin/arm64 or /bin/x64
+    // Check if dir ends in /usr/bin, /bin, /bin/arm64, or /bin/x64
     if (fs::path(dir).filename() == "bin") {
-      appRoot = fs::path(dir).parent_path().string();
+      fs::path parent = fs::path(dir).parent_path();
+      if (parent.filename() == "usr" && parent.has_parent_path()) {
+        appRoot = parent.parent_path().string();
+      } else {
+        appRoot = parent.string();
+      }
     } else if ((fs::path(dir).filename() == "arm64" || fs::path(dir).filename() == "x64") && fs::path(dir).parent_path().filename() == "bin") {
       appRoot = fs::path(dir).parent_path().parent_path().string();
     } else if (fs::path(dir).parent_path().filename() == "Steam" || fs::path(dir).parent_path().parent_path().filename() == "Steam") {
@@ -325,6 +387,7 @@ ScanResult RunScan(const ScanOptions& options) {
         binPath = stableRoot + binPath.substr(versionedRoot.size());
       }
       appDirs[stableRoot].push_back(binPath);
+      appDirRawBins[stableRoot].push_back(b);
       if (binaryToOrigin.count(b)) {
         binaryToOrigin[binPath] = binaryToOrigin[b];
       }
@@ -333,35 +396,91 @@ ScanResult RunScan(const ScanOptions& options) {
   }
 
   std::set<std::string> detectedExes;
+  std::vector<std::string> structuredRoots;
+
+  auto isInsideStructuredApp = [&structuredRoots](const std::string& p) {
+    for (const auto& root : structuredRoots) {
+      if (p.size() > root.size() && p.rfind(root + "/", 0) == 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  struct PendingDirApp {
+    std::string appRoot;
+    std::string versionedRoot;
+    Shapes::AppCandidate cand;
+  };
+  std::vector<PendingDirApp> pendingDirApps;
 
   for (const auto& [appRoot, bins] : appDirs) {
+    // A self-updater's `<tool>/versions/` directory holds version-numbered standalone
+    // binaries (`2.1.330`, `2.1.332`); let the lone-binary Runtime pass pick the newest
+    // one under `<tool>` instead of creating a bogus Cli app named `versions`.
+    if (fs::path(appRoot).filename() == "versions") {
+      continue;
+    }
+    std::string versionedRoot = appRootVersionedPath.count(appRoot) ? appRootVersionedPath.at(appRoot) : appRoot;
     auto cand = Shapes::DetectDirectoryShape(appRoot, bins);
     if (cand) {
       if (cand->version.empty() && appRootVersionedPath.count(appRoot)) {
-        cand->version = Shapes::ExtractVersionFromPath(appRootVersionedPath.at(appRoot));
+        cand->version = Shapes::ExtractVersionFromPath(versionedRoot);
       }
       if (binaryToOrigin.count(cand->exe_path)) {
         cand->origin = binaryToOrigin.at(cand->exe_path);
       } else if (!bins.empty() && binaryToOrigin.count(bins.front())) {
         cand->origin = binaryToOrigin.at(bins.front());
       }
-      result.apps.push_back(*cand);
       detectedExes.insert(cand->exe_path);
+      for (const auto& b : bins) detectedExes.insert(b);
+      for (const auto& raw : appDirRawBins[appRoot]) detectedExes.insert(raw);
+      if (cand->shape == Shapes::ShapeType::Electron ||
+          cand->shape == Shapes::ShapeType::Chromium ||
+          cand->shape == Shapes::ShapeType::Gecko ||
+          cand->shape == Shapes::ShapeType::Game) {
+        structuredRoots.push_back(appRoot);
+        if (versionedRoot != appRoot) {
+          structuredRoots.push_back(versionedRoot);
+        }
+      }
+      pendingDirApps.push_back({appRoot, versionedRoot, *cand});
     }
   }
 
+  for (const auto& item : pendingDirApps) {
+    if (item.cand.shape == Shapes::ShapeType::Cli &&
+        (isInsideStructuredApp(item.appRoot) || isInsideStructuredApp(item.versionedRoot))) {
+      continue;
+    }
+    result.apps.push_back(item.cand);
+  }
+
   // Also check lone binaries (like claude CLI standalone in ~/.local/share/claude/versions/...)
+  // Collapse multiple versioned binaries under the same `<tool>/versions/` folder to the newest.
+  std::map<std::string, Shapes::AppCandidate> versionedRuntimes;
   for (const auto& [binPath, details] : loneBinaries) {
-    if (!detectedExes.count(binPath)) {
+    if (!detectedExes.count(binPath) && !isInsideStructuredApp(binPath)) {
       auto cand = Shapes::DetectBinaryShape(binPath, details);
       if (cand && cand->shape == Shapes::ShapeType::Runtime) {
         if (binaryToOrigin.count(binPath)) {
           cand->origin = binaryToOrigin.at(binPath);
         }
-        result.apps.push_back(*cand);
-        detectedExes.insert(binPath);
+        if (fs::path(binPath).parent_path().filename() == "versions") {
+          auto it = versionedRuntimes.find(cand->dir);
+          if (it == versionedRuntimes.end() || cand->exe_path > it->second.exe_path) {
+            versionedRuntimes[cand->dir] = *cand;
+          }
+        } else {
+          result.apps.push_back(*cand);
+          detectedExes.insert(binPath);
+        }
       }
     }
+  }
+  for (const auto& [_, cand] : versionedRuntimes) {
+    result.apps.push_back(cand);
+    detectedExes.insert(cand.exe_path);
   }
 
   if (opts.scan_overlays && !result.explicit_dirs) {

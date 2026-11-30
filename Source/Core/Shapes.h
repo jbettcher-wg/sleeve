@@ -11,6 +11,7 @@ namespace Sleeve::Shapes {
 
 enum class ShapeType {
   Electron,
+  Chromium,
   Gecko,
   Game,
   Runtime,
@@ -39,6 +40,7 @@ struct AppCandidate {
   std::map<std::string, std::string> default_env;
   std::map<std::string, bool> presets;
   bool desktop_enabled {true};
+  bool startup_notify {false};
   std::string pacman_package;
   std::string rootfs_base;
   // Where the scanner found this: a requested directory, or "overlay:<rootfs>".

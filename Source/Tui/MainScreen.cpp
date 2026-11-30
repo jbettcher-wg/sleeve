@@ -57,9 +57,22 @@ Component CreateMainScreen(AppState* state, ScreenInteractive* screen) {
   MenuOption menu_opt;
   menu_opt.on_enter = [state, screen]() {
     if (state->selected_app_index >= 0 && state->selected_app_index < static_cast<int>(state->records.size())) {
-      state->editing_record = state->records[state->selected_app_index];
-      state->edit_args_str = Record::JoinArgsForEditing(state->editing_record.args);
-      state->edit_env_str = Record::JoinEnvForEditing(state->editing_record.env);
+      const auto& rec = state->records[state->selected_app_index];
+      state->editing_record = rec;
+      state->edit_args_str = Record::JoinArgsForEditing(rec.args);
+      state->edit_env_str = Record::JoinEnvForEditing(rec.env);
+      state->edit_code_cache = !rec.appconfig.count("EnableCodeCachingWIP") || rec.appconfig.at("EnableCodeCachingWIP") != "0";
+      state->edit_cache_scope_index = 2;
+      if (rec.appconfig.count("CodeCacheScope")) {
+        const auto& sc = rec.appconfig.at("CodeCacheScope");
+        if (sc == "off") state->edit_cache_scope_index = 0;
+        else if (sc == "rootfs") state->edit_cache_scope_index = 1;
+        else if (sc == "all") state->edit_cache_scope_index = 3;
+      }
+      state->edit_cmp_fusion = !rec.appconfig.count("DisableCmpBranchFusion") || rec.appconfig.at("DisableCmpBranchFusion") == "0";
+      state->edit_profile_stats = rec.appconfig.count("ProfileStats") && rec.appconfig.at("ProfileStats") == "1";
+      state->edit_host_shell = rec.appconfig.count("HostShell") && (rec.appconfig.at("HostShell") == "1" || rec.appconfig.at("HostShell") == "true");
+      state->edit_emulator_path = rec.emulator.value_or("");
       state->current_tab = ScreenTab::Options;
       screen->PostEvent(Event::Custom);
     }

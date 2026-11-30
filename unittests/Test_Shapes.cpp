@@ -159,9 +159,40 @@ TEST_CASE("Shapes: A pacman package only claims the desktop files it owns", "[sl
     auto avahi = DetectPacmanPackage(overlay, pacmanLocal + "/avahi-1-1/desc");
     REQUIRE(avahi.has_value());
     CHECK(avahi->exe_path == overlay + "/usr/bin/avahi-discover");
+
+    // When installed as a transitive dependency (%REASON% == 1), it must NOT surface as an app.
+    {
+      std::ofstream f(pacmanLocal + "/avahi-1-1/desc");
+      f << "%NAME%\navahi\n\n%VERSION%\n1-1\n\n%REASON%\n1\n";
+    }
+    CHECK_FALSE(DetectPacmanPackage(overlay, pacmanLocal + "/avahi-1-1/desc").has_value());
   }
 
   fs::remove_all(overlay);
+}
+
+TEST_CASE("Shapes: Chromium browser is distinguished from Electron IDE", "[sleeve][shapes]") {
+  std::string tmpDir = "/tmp/sleeve_test_shapes_chromium";
+  fs::remove_all(tmpDir);
+  fs::create_directories(tmpDir);
+  { std::ofstream f(tmpDir + "/chrome_crashpad_handler"); f << "x"; }
+  { std::ofstream f(tmpDir + "/v8_context_snapshot.bin"); f << "x"; }
+  { std::ofstream f(tmpDir + "/product_logo_256.png"); f << "x"; }
+  std::string exe = tmpDir + "/chrome";
+  { std::ofstream f(exe); f << "#!/bin/sh\n"; }
+
+  auto cand = DetectDirectoryShape(tmpDir, {exe});
+  REQUIRE(cand.has_value());
+  CHECK(cand->shape == ShapeType::Chromium);
+  CHECK(cand->name == "google-chrome");
+  CHECK(cand->title == "Google Chrome");
+  CHECK(cand->categories == "Network;WebBrowser;");
+  CHECK(cand->exec_field == "%U");
+  REQUIRE(cand->default_args.size() == 2);
+  CHECK(cand->default_args[0] == "--no-sandbox");
+  CHECK(cand->default_args[1] == "--ozone-platform=wayland");
+
+  fs::remove_all(tmpDir);
 }
 
 TEST_CASE("Shapes: Gecko profile argument is stored unquoted", "[sleeve][shapes]") {

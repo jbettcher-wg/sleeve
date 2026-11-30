@@ -60,6 +60,7 @@ struct AppState {
   int edit_cache_scope_index {2}; // 0: off, 1: rootfs, 2: home, 3: all
   bool edit_cmp_fusion {true};
   bool edit_profile_stats {false};
+  bool edit_host_shell {false};
   std::string edit_emulator_path;
 
   // Health state

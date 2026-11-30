@@ -42,6 +42,7 @@ Component CreateOptionsScreen(AppState* state, ScreenInteractive* screen) {
   static const std::vector<std::string> scope_entries = {"off", "rootfs", "home", "all"};
   auto radio_scope = Radiobox(&scope_entries, &state->edit_cache_scope_index);
   auto cb_cmp_fusion = Checkbox("Compare-Branch Fusion", &state->edit_cmp_fusion);
+  auto cb_host_shell = Checkbox("Host Shell Escape (native host /bin/bash for IDEs & agents)", &state->edit_host_shell);
   auto cb_profile_stats = Checkbox("ProfileStats (/dev/shm/powerarm-<pid>-stats)", &state->edit_profile_stats);
   auto cb_mangohud = Checkbox("MangoHud HUD overlay", &state->editing_record.mangohud.enabled);
   auto input_emulator = Input(&state->edit_emulator_path, "stable via binfmt or /path/to/POWERarm");
@@ -57,6 +58,11 @@ Component CreateOptionsScreen(AppState* state, ScreenInteractive* screen) {
       state->editing_record.appconfig["CodeCacheScope"] = scope_entries[state->edit_cache_scope_index];
     }
     state->editing_record.appconfig["DisableCmpBranchFusion"] = state->edit_cmp_fusion ? "0" : "1";
+    if (state->edit_host_shell) {
+      state->editing_record.appconfig["HostShell"] = "1";
+    } else if (state->editing_record.appconfig.count("HostShell")) {
+      state->editing_record.appconfig["HostShell"] = "0";
+    }
     state->editing_record.appconfig["ProfileStats"] = state->edit_profile_stats ? "1" : "0";
 
     if (state->edit_emulator_path.empty() || state->edit_emulator_path == "stable") {
@@ -88,6 +94,7 @@ Component CreateOptionsScreen(AppState* state, ScreenInteractive* screen) {
   container->Add(cb_code_cache);
   container->Add(radio_scope);
   container->Add(cb_cmp_fusion);
+  container->Add(cb_host_shell);
   container->Add(cb_profile_stats);
   container->Add(cb_mangohud);
   container->Add(input_emulator);
@@ -95,7 +102,7 @@ Component CreateOptionsScreen(AppState* state, ScreenInteractive* screen) {
 
   return Renderer(container, [state, input_exe, input_args, input_env, input_rootfs,
                              cb_desktop, cb_startup_notify, input_wmclass, cb_code_cache, radio_scope,
-                             cb_cmp_fusion, cb_profile_stats, cb_mangohud, input_emulator, buttons]() {
+                             cb_cmp_fusion, cb_host_shell, cb_profile_stats, cb_mangohud, input_emulator, buttons]() {
     return vbox({
       text(" Options: " + state->editing_record.name) | bold,
       separator(),
@@ -114,6 +121,7 @@ Component CreateOptionsScreen(AppState* state, ScreenInteractive* screen) {
       cb_code_cache->Render(),
       hbox({ text("  Scope:     ") | color(Color::Palette16(8)), radio_scope->Render() }),
       cb_cmp_fusion->Render(),
+      cb_host_shell->Render(),
       cb_profile_stats->Render(),
       cb_mangohud->Render(),
       hbox({ text("Emulator:    ") | bold, input_emulator->Render() | flex }),

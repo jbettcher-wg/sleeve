@@ -199,3 +199,68 @@ TEST_CASE("Scanner: A version directory with no alias is reported as it is", "[s
   REQUIRE(result.apps.size() == 1);
   CHECK(result.apps[0].exe_path == app + "/3.2.1/bin/thing");
 }
+
+TEST_CASE("Scanner: Shared libraries, CMakeFiles probes, and old claude versions are ignored", "[sleeve][scanner]") {
+  SleeveTest::ScopedTestHome home("scanner-filters");
+  REQUIRE(Backend::SetActiveBackend("powerarm"));
+
+  // 1. Executable .so and CMakeFiles compiler-ABI probe (must both be ignored)
+  SleeveTest::WriteFakeElf(home.Path("ScanRoot/GuestThunks/libVDSO-a64-guest.so"), SleeveTest::kMachineAArch64);
+  SleeveTest::WriteFakeElf(home.Path("ScanRoot/sub/CMakeFiles/4.4.0/CMakeDetermineCompilerABI_C.bin"), SleeveTest::kMachineAArch64);
+  SleeveTest::WriteFakeElf(home.Path("ScanRoot/realapp/libhelper.so.1"), SleeveTest::kMachineAArch64);
+  SleeveTest::WriteFakeElf(home.Path("ScanRoot/realapp/realapp"), SleeveTest::kMachineAArch64);
+
+  Scanner::ScanOptions opts;
+  opts.search_dirs = {home.Path("ScanRoot")};
+  auto result = Scanner::RunScan(opts);
+
+  REQUIRE(result.apps.size() == 1);
+  CHECK(result.apps[0].name == "realapp");
+  CHECK(result.apps[0].exe_path == home.Path("ScanRoot/realapp/realapp"));
+}
+
+TEST_CASE("Scanner: Nested Electron helpers, AppDirs, and AppImages resolve cleanly", "[sleeve][scanner]") {
+  SleeveTest::ScopedTestHome home("scanner-nested-and-appimage");
+  REQUIRE(Backend::SetActiveBackend("powerarm"));
+
+  // 1. Electron app with nested helper binary (bin/copilot-shim/copilot)
+  std::string vscode = home.Path("Apps/vscode-arm64/1.138.0");
+  fs::create_directories(vscode + "/resources/app");
+  {
+    std::ofstream f(vscode + "/resources/app/product.json");
+    f << "{\n  \"nameShort\": \"Code\",\n  \"applicationName\": \"code\"\n}\n";
+  }
+  SleeveTest::WriteFakeElf(vscode + "/bin/code", SleeveTest::kMachineAArch64);
+  SleeveTest::WriteFakeElf(vscode + "/bin/copilot-shim/copilot", SleeveTest::kMachineAArch64);
+  fs::create_symlink("1.138.0", fs::path(home.Path("Apps/vscode-arm64")) / "current");
+
+  // 2. AppDir with usr/bin/{eden-cli, eglantine}
+  SleeveTest::WriteFakeElf(home.Path("Apps/appdir-daily/usr/bin/eden-cli"), SleeveTest::kMachineAArch64);
+  SleeveTest::WriteFakeElf(home.Path("Apps/appdir-daily/usr/bin/eglantine"), SleeveTest::kMachineAArch64);
+
+  // 3. Standalone .AppImage sitting directly in Apps/
+  SleeveTest::WriteFakeElf(home.Path("Apps/eglantine-aarch64.AppImage"), SleeveTest::kMachineAArch64);
+
+  Scanner::ScanOptions opts;
+  opts.search_dirs = {home.Path("Apps")};
+  auto result = Scanner::RunScan(opts);
+
+  REQUIRE(result.apps.size() == 3);
+
+  bool sawCode = false, sawAppDir = false, sawAppImage = false;
+  for (const auto& a : result.apps) {
+    if (a.name == "code") {
+      sawCode = true;
+      CHECK(a.shape == Shapes::ShapeType::Electron);
+    } else if (a.name == "appdir-daily") {
+      sawAppDir = true;
+      CHECK(a.exe_path == home.Path("Apps/appdir-daily/usr/bin/eglantine"));
+    } else if (a.name == "eglantine-aarch64") {
+      sawAppImage = true;
+      CHECK(a.shape == Shapes::ShapeType::Runtime);
+    }
+  }
+  CHECK(sawCode);
+  CHECK(sawAppDir);
+  CHECK(sawAppImage);
+}

@@ -37,7 +37,11 @@ struct ScanResult {
 
 struct ScanOptions {
   std::vector<std::string> search_dirs;
-  std::set<std::string> prune_names {".git", "node_modules", "RootFS", "build", "build-powerarm", "build-powerarm-tests", "cache", ".cache", "tmp"};
+  std::set<std::string> prune_names {
+    ".git", "node_modules", "RootFS", "CMakeFiles", "GuestThunks", "HostThunks",
+    "powerarm-stable", "mise", "cargo", "rustup", "go", "__pycache__",
+    "build", "build-powerarm", "build-powerarm-tests", "cache", ".cache", "tmp", "Trash"
+  };
   int max_depth {4};
   bool scan_overlays {true};
   bool scan_bin_dir {true};

@@ -16,6 +16,7 @@ namespace fs = std::filesystem;
 std::string ShapeToString(ShapeType shape) {
   switch (shape) {
     case ShapeType::Electron: return "electron";
+    case ShapeType::Chromium: return "chromium";
     case ShapeType::Gecko:    return "gecko";
     case ShapeType::Game:     return "game";
     case ShapeType::Runtime:  return "runtime";
@@ -27,6 +28,7 @@ std::string ShapeToString(ShapeType shape) {
 
 ShapeType StringToShape(const std::string& str) {
   if (str == "electron") return ShapeType::Electron;
+  if (str == "chromium") return ShapeType::Chromium;
   if (str == "gecko")    return ShapeType::Gecko;
   if (str == "game")     return ShapeType::Game;
   if (str == "runtime")  return ShapeType::Runtime;
@@ -131,13 +133,71 @@ std::optional<AppCandidate> DetectDirectoryShape(const std::string& dirPath, con
     return cand;
   }
 
-  // 1. Electron Detection
+  // 1. Chromium-family Browser vs Electron Detection
   bool hasCrashpad = fs::exists(dirPath + "/chrome_crashpad_handler");
   bool hasV8 = fs::exists(dirPath + "/v8_context_snapshot.bin");
   bool hasPackageJson = fs::exists(dirPath + "/resources/app/package.json");
   bool hasProductJson = fs::exists(dirPath + "/resources/app/product.json");
+  bool hasElectronAsar = fs::exists(dirPath + "/resources/electron.asar") ||
+                         fs::exists(dirPath + "/resources/default_app.asar") ||
+                         fs::exists(dirPath + "/resources/app.asar");
 
-  if (hasCrashpad || hasV8 || hasPackageJson || hasProductJson) {
+  // Chromium / Chrome / Brave / Edge / Vivaldi carry chrome_crashpad_handler and
+  // v8_context_snapshot.bin without Electron's resources/{app,electron.asar}.
+  if ((hasCrashpad || hasV8) && !hasPackageJson && !hasProductJson && !hasElectronAsar) {
+    std::string browserExe;
+    std::string browserKey;
+    for (const auto& b : aarch64Binaries) {
+      std::string fname = fs::path(b).filename().string();
+      if (fname == "chrome" || fname == "google-chrome" || fname == "chromium" ||
+          fname == "brave" || fname == "msedge" || fname == "vivaldi-bin") {
+        browserExe = b;
+        browserKey = fname;
+        break;
+      }
+    }
+    if (!browserExe.empty()) {
+      cand.shape = ShapeType::Chromium;
+      cand.default_args = {"--no-sandbox", "--ozone-platform=wayland"};
+      cand.exec_field = "%U";
+      cand.desktop_enabled = true;
+      cand.categories = "Network;WebBrowser;";
+      cand.mimetypes = "text/html;x-scheme-handler/http;x-scheme-handler/https;";
+      cand.exe_path = browserExe;
+
+      if (browserKey == "chrome" || browserKey == "google-chrome") {
+        cand.name = "google-chrome";
+        cand.title = "Google Chrome";
+        cand.wmclass = "google-chrome";
+      } else if (browserKey == "brave") {
+        cand.name = "brave";
+        cand.title = "Brave";
+        cand.wmclass = "brave-browser";
+      } else if (browserKey == "msedge") {
+        cand.name = "microsoft-edge";
+        cand.title = "Microsoft Edge";
+        cand.wmclass = "microsoft-edge";
+      } else if (browserKey == "vivaldi-bin") {
+        cand.name = "vivaldi";
+        cand.title = "Vivaldi";
+        cand.wmclass = "vivaldi-stable";
+      } else {
+        cand.name = "chromium";
+        cand.title = "Chromium";
+        cand.wmclass = "chromium";
+      }
+
+      for (const char* logo : {"/product_logo_256.png", "/product_logo_128.png", "/product_logo_64.png", "/product_logo_48.png"}) {
+        if (fs::exists(dirPath + logo)) {
+          cand.icon_path = dirPath + logo;
+          break;
+        }
+      }
+      return cand;
+    }
+  }
+
+  if (hasCrashpad || hasV8 || hasPackageJson || hasProductJson || hasElectronAsar) {
     cand.shape = ShapeType::Electron;
     cand.default_args = {"--no-sandbox"};
     cand.default_env["ELECTRON_OZONE_PLATFORM_HINT"] = "auto";
@@ -321,7 +381,27 @@ std::optional<AppCandidate> DetectDirectoryShape(const std::string& dirPath, con
   cand.shape = ShapeType::Cli;
   cand.name = fs::path(dirPath).filename().string();
   cand.title = cand.name;
-  cand.exe_path = aarch64Binaries.front();
+  for (const auto& b : aarch64Binaries) {
+    if (fs::path(b).filename().string() == cand.name) {
+      cand.exe_path = b;
+      break;
+    }
+  }
+  if (cand.exe_path.empty()) {
+    for (const auto& b : aarch64Binaries) {
+      std::string fname = fs::path(b).filename().string();
+      bool isHelper = (fname.size() > 4 && fname.rfind("-cli") == fname.size() - 4) ||
+                      (fname.size() > 7 && fname.rfind("-worker") == fname.size() - 7) ||
+                      fname.find("-worker-") != std::string::npos;
+      if (!isHelper) {
+        cand.exe_path = b;
+        break;
+      }
+    }
+  }
+  if (cand.exe_path.empty()) {
+    cand.exe_path = aarch64Binaries.front();
+  }
   cand.desktop_enabled = false;
   return cand;
 }
@@ -331,7 +411,12 @@ std::optional<AppCandidate> DetectBinaryShape(const std::string& binaryPath, con
   cand.dir = fs::path(binaryPath).parent_path().string();
   cand.exe_path = binaryPath;
   cand.name = fs::path(binaryPath).filename().string();
-  if (std::regex_match(cand.name, std::regex(R"(\d+(\.\d+)*)"))) {
+  bool isAppImage = cand.exe_path.size() > 9 &&
+                    (cand.exe_path.rfind(".AppImage") == cand.exe_path.size() - 9 ||
+                     cand.exe_path.rfind(".appimage") == cand.exe_path.size() - 9);
+  if (isAppImage) {
+    cand.name.resize(cand.name.size() - 9);
+  } else if (std::regex_match(cand.name, std::regex(R"(\d+(\.\d+)*)"))) {
     fs::path p(binaryPath);
     if (p.parent_path().filename() == "versions") {
       cand.name = p.parent_path().parent_path().filename().string();
@@ -341,8 +426,8 @@ std::optional<AppCandidate> DetectBinaryShape(const std::string& binaryPath, con
   if (!cand.title.empty()) cand.title[0] = std::toupper(cand.title[0]);
   cand.version = ExtractVersionFromPath(binaryPath);
 
-  // Check if Runtime (single binary > 30MB, e.g. Claude Code, Bun, Node)
-  if (details.file_size > 30 * 1024 * 1024) {
+  // Check if Runtime (AppImage or single binary > 30MB, e.g. Claude Code, Bun, Node)
+  if (isAppImage || details.file_size > 30 * 1024 * 1024) {
     bool hasGuiLibs = false;
     for (const auto& lib : details.needed_libs) {
       if (lib.find("libX") != std::string::npos || lib.find("libgtk") != std::string::npos ||
@@ -371,6 +456,7 @@ std::optional<AppCandidate> DetectPacmanPackage(const std::string& overlayRoot, 
 
   std::string pkgName;
   std::string pkgVer;
+  std::string pkgReason;
 
   std::istringstream stream(desc);
   std::string line;
@@ -384,10 +470,18 @@ std::optional<AppCandidate> DetectPacmanPackage(const std::string& overlayRoot, 
       if (std::getline(stream, pkgVer)) {
         while (!pkgVer.empty() && (pkgVer.back() == '\r' || pkgVer.back() == ' ')) pkgVer.pop_back();
       }
+    } else if (line == "%REASON%") {
+      if (std::getline(stream, pkgReason)) {
+        while (!pkgReason.empty() && (pkgReason.back() == '\r' || pkgReason.back() == ' ')) pkgReason.pop_back();
+      }
     }
   }
 
   if (pkgName.empty()) return std::nullopt;
+  // Packages pulled in as transitive dependencies (%REASON% == 1, such as avahi,
+  // pinentry, or v4l-utils) are library support for real apps, not apps the user
+  // asked to put in their desktop menu.
+  if (pkgReason == "1") return std::nullopt;
 
   // Which .desktop file this package ships is not a guess: pacman records every path the
   // package owns next to the desc. Matching on the file name instead made `gnupg` claim

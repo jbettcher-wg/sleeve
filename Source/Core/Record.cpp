@@ -150,6 +150,7 @@ AppRecord CreateFromCandidate(const Shapes::AppCandidate& cand, const std::strin
   if (!cand.rootfs_base.empty()) {
     rec.rootfs = cand.rootfs_base;
   } else if (cand.shape == Shapes::ShapeType::Electron ||
+             cand.shape == Shapes::ShapeType::Chromium ||
              cand.shape == Shapes::ShapeType::Gecko ||
              cand.shape == Shapes::ShapeType::Game) {
     // Prefer the backend's desktop rootfs (the one carrying the overlay packages)
@@ -164,11 +165,29 @@ AppRecord CreateFromCandidate(const Shapes::AppCandidate& cand, const std::strin
     rec.rootfs = defaultRootfs;
   }
 
-  // Default AppConfig
+  // Default AppConfig + per-shape POWER9 / host-escape presets
   rec.appconfig["EnableCodeCachingWIP"] = "1";
   rec.appconfig["CodeCacheScope"] = "home";
   rec.appconfig["DisableCmpBranchFusion"] = "0";
   rec.appconfig["ProfileStats"] = "0";
+  switch (cand.shape) {
+    case Shapes::ShapeType::Electron:
+    case Shapes::ShapeType::Runtime:
+      rec.appconfig["HostShell"] = "1";
+      rec.appconfig["THP"] = "lookup,code";
+      break;
+    case Shapes::ShapeType::Chromium:
+    case Shapes::ShapeType::Gecko:
+      rec.appconfig["THP"] = "lookup,code";
+      break;
+    case Shapes::ShapeType::Game:
+      rec.appconfig["THP"] = "lookup,code";
+      rec.appconfig["CoreIsolate"] = "1";
+      rec.appconfig["SchedPassthrough"] = "1";
+      break;
+    default:
+      break;
+  }
 
   // Desktop
   const auto& backend = Backend::GetActiveBackend();
@@ -179,6 +198,7 @@ AppRecord CreateFromCandidate(const Shapes::AppCandidate& cand, const std::strin
   rec.desktop.categories = cand.categories;
   rec.desktop.mimetypes = cand.mimetypes;
   rec.desktop.exec_field = cand.exec_field;
+  rec.desktop.startup_notify = cand.startup_notify;
 
   if (cand.shape == Shapes::ShapeType::Pacman) {
     rec.source.kind = "pacman";
