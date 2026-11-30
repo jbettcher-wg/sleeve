@@ -170,6 +170,9 @@ TEST_CASE("Generate: Guest overlay shell script entrypoints run via backend emul
   r.args = {"-tcp"};
 
   auto out = Generate::GenerateFiles(r);
+  CHECK(out.launcher_content.find("unset WAYLAND_DISPLAY WAYLAND_SOCKET VK_USE_PLATFORM_WAYLAND_KHR") != std::string::npos);
+  CHECK(out.launcher_content.find("export SDL_VIDEODRIVER=\"${SDL_VIDEODRIVER:-x11}\"") != std::string::npos);
+  CHECK(out.launcher_content.find("export VK_USE_PLATFORM_XCB_KHR=\"${VK_USE_PLATFORM_XCB_KHR:-1}\"") != std::string::npos);
   CHECK(out.launcher_content.find("exec FEX \"/usr/bin/steam-runtime\" -tcp \"$@\"") != std::string::npos);
 
   REQUIRE(Backend::SetActiveBackend("powerarm"));

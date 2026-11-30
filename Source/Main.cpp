@@ -339,27 +339,66 @@ int main(int argc, char** argv) {
       }
     }
 
-    // Fallback: match a package installed in a RootFS overlay (e.g. `sleeve add steam`).
+    // Fast-path: check installed packages in the target RootFS overlay directly before
+    // walking the user's home directory, so `sleeve add steam` completes immediately.
     std::string expandedPath = Paths::ExpandUser(path);
-    auto scanned = Scanner::RunScan({});
-    for (auto cand : scanned.apps) {
-      if (cand.shape == Shapes::ShapeType::Pacman &&
-          (cand.name == path || cand.pacman_package == path || cand.exe_path == expandedPath)) {
-        if (!customName.empty()) cand.name = customName;
-        if (!explicitRootfs.empty()) cand.rootfs_base = defaultRootfs;
-        if (!Record::IsValidAppName(cand.name)) {
-          std::cerr << "Error: '" << cand.name << "' is not usable as an app name; pass --name\n";
-          return 1;
+    auto tryOverlayBase = [&](const std::string& baseDir) -> std::optional<Shapes::AppCandidate> {
+      if (baseDir.empty()) return std::nullopt;
+      std::string overlayDir = baseDir + "-overlay";
+      std::string pacmanLocal = overlayDir + "/var/lib/pacman/local";
+      std::error_code ec;
+      if (!fs::exists(pacmanLocal, ec)) return std::nullopt;
+      for (const auto& pkgEntry : fs::directory_iterator(pacmanLocal, ec)) {
+        if (!pkgEntry.is_directory(ec)) continue;
+        std::string entryName = pkgEntry.path().filename().string();
+        if (path.find('/') == std::string::npos && entryName.rfind(path + "-", 0) != 0) {
+          continue;
         }
-        auto rec = Record::CreateFromCandidate(cand, defaultRootfs);
-        if (!Record::SaveRecord(rec)) {
-          std::cerr << "Error: could not write record for '" << rec.name << "'\n";
-          return 1;
+        std::string descPath = pkgEntry.path().string() + "/desc";
+        if (!fs::exists(descPath, ec)) continue;
+        auto cand = Shapes::DetectPacmanPackage(overlayDir, descPath);
+        if (cand && (cand->name == path || cand->pacman_package == path || cand->exe_path == expandedPath)) {
+          cand->rootfs_base = baseDir;
+          return cand;
         }
-        std::cout << "Added overlay package app '" << rec.name << "' (" << rec.title
-                  << ", rootfs: " << Paths::ContractUser(rec.rootfs) << ")\n";
-        return 0;
       }
+      return std::nullopt;
+    };
+
+    std::optional<Shapes::AppCandidate> overlayCand = tryOverlayBase(defaultRootfs);
+    if (!overlayCand) {
+      for (const auto& r : RootFS::DiscoverRootFSes().rootfses) {
+        if (r.base_path == defaultRootfs) continue;
+        overlayCand = tryOverlayBase(r.base_path);
+        if (overlayCand) break;
+      }
+    }
+    if (!overlayCand) {
+      auto scanned = Scanner::RunScan({});
+      for (const auto& cand : scanned.apps) {
+        if (cand.shape == Shapes::ShapeType::Pacman &&
+            (cand.name == path || cand.pacman_package == path || cand.exe_path == expandedPath)) {
+          overlayCand = cand;
+          break;
+        }
+      }
+    }
+    if (overlayCand) {
+      auto cand = *overlayCand;
+      if (!customName.empty()) cand.name = customName;
+      if (!explicitRootfs.empty()) cand.rootfs_base = defaultRootfs;
+      if (!Record::IsValidAppName(cand.name)) {
+        std::cerr << "Error: '" << cand.name << "' is not usable as an app name; pass --name\n";
+        return 1;
+      }
+      auto rec = Record::CreateFromCandidate(cand, defaultRootfs);
+      if (!Record::SaveRecord(rec)) {
+        std::cerr << "Error: could not write record for '" << rec.name << "'\n";
+        return 1;
+      }
+      std::cout << "Added overlay package app '" << rec.name << "' (" << rec.title
+                << ", rootfs: " << Paths::ContractUser(rec.rootfs) << ")\n";
+      return 0;
     }
 
     std::cerr << "Error: could not detect a " << Backend::GetActiveBackend().archName

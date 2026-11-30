@@ -556,6 +556,14 @@ std::optional<AppCandidate> DetectPacmanPackage(const std::string& overlayRoot, 
   cand.wmclass = wm.empty() ? pkgName : wm;
   cand.desktop_enabled = true;
 
+  if (pkgName == "steam") {
+    cand.default_args = {"-tcp"};
+    cand.exec_field = "%U";
+    if (wm.empty()) {
+      cand.wmclass = "steam";
+    }
+  }
+
   // Resolve executable path inside overlay or rootfs
   std::string exeCmd = exec;
   size_t sp = exeCmd.find(' ');
@@ -572,11 +580,24 @@ std::optional<AppCandidate> DetectPacmanPackage(const std::string& overlayRoot, 
     if (icon[0] == '/') {
       cand.icon_path = overlayRoot + icon;
     } else {
-      // Look in hicolor or pixmaps
-      std::string px = overlayRoot + "/usr/share/pixmaps/" + icon + ".png";
-      if (fs::exists(px)) {
-        cand.icon_path = px;
-      } else {
+      // Look in hicolor (256x256 down to 48x48, scalable) or pixmaps inside the overlay
+      // so guest-only packages like Steam still display a crisp icon in the host launcher.
+      std::vector<std::string> iconCandidates = {
+        overlayRoot + "/usr/share/icons/hicolor/256x256/apps/" + icon + ".png",
+        overlayRoot + "/usr/share/icons/hicolor/128x128/apps/" + icon + ".png",
+        overlayRoot + "/usr/share/icons/hicolor/64x64/apps/" + icon + ".png",
+        overlayRoot + "/usr/share/icons/hicolor/48x48/apps/" + icon + ".png",
+        overlayRoot + "/usr/share/icons/hicolor/scalable/apps/" + icon + ".svg",
+        overlayRoot + "/usr/share/pixmaps/" + icon + ".png",
+        overlayRoot + "/usr/share/pixmaps/" + icon + ".svg",
+      };
+      for (const auto& candidate : iconCandidates) {
+        if (fs::exists(candidate, ec)) {
+          cand.icon_path = candidate;
+          break;
+        }
+      }
+      if (cand.icon_path.empty()) {
         cand.icon_path = icon;
       }
     }

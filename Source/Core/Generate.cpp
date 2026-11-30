@@ -119,6 +119,17 @@ GeneratedOutputs GenerateFiles(const Record::AppRecord& r) {
     ss << "export " << backend.envPrefix << "PROFILESTATS=1\n";
   }
 
+  if (backend.targetArch == Backend::TargetArch::X86_64 &&
+      (r.desktop.enabled || r.shape == "game" || r.name == "steam")) {
+    // Route x86 desktop/game clients through Xwayland/XCB so SDL, GTK, Qt, CEF, and
+    // Vulkan WSI do not pick native Wayland guest-callback paths on ppc64le.
+    ss << "unset WAYLAND_DISPLAY WAYLAND_SOCKET VK_USE_PLATFORM_WAYLAND_KHR\n";
+    ss << "export SDL_VIDEODRIVER=\"${SDL_VIDEODRIVER:-x11}\"\n";
+    ss << "export GDK_BACKEND=\"${GDK_BACKEND:-x11}\"\n";
+    ss << "export QT_QPA_PLATFORM=\"${QT_QPA_PLATFORM:-xcb}\"\n";
+    ss << "export VK_USE_PLATFORM_XCB_KHR=\"${VK_USE_PLATFORM_XCB_KHR:-1}\"\n";
+  }
+
   for (const auto& [k, v] : r.env) {
     ss << "export " << k << "=\"${" << k << ":-" << EscapeForDoubleQuotes(v) << "}\"\n";
   }

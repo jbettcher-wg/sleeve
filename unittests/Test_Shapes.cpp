@@ -217,3 +217,40 @@ TEST_CASE("Shapes: Gecko profile argument is stored unquoted", "[sleeve][shapes]
 
   fs::remove_all(tmpDir);
 }
+
+TEST_CASE("Shapes: Overlay steam package carries -tcp, %U, and hicolor icon", "[sleeve][shapes]") {
+  std::string overlay = "/tmp/sleeve_test_shapes_steam_overlay";
+  fs::remove_all(overlay);
+  fs::create_directories(overlay + "/usr/share/applications");
+  fs::create_directories(overlay + "/usr/share/icons/hicolor/256x256/apps");
+  fs::create_directories(overlay + "/var/lib/pacman/local/steam-1.0.0.87-3");
+
+  {
+    std::ofstream f(overlay + "/usr/share/applications/steam.desktop");
+    f << "[Desktop Entry]\nName=Steam\nExec=/usr/bin/steam %U\nIcon=steam\nCategories=Network;FileTransfer;Game;\n";
+  }
+  {
+    std::ofstream f(overlay + "/usr/share/icons/hicolor/256x256/apps/steam.png");
+    f << "png";
+  }
+  {
+    std::ofstream f(overlay + "/var/lib/pacman/local/steam-1.0.0.87-3/desc");
+    f << "%NAME%\nsteam\n\n%VERSION%\n1.0.0.87-3\n";
+  }
+  {
+    std::ofstream f(overlay + "/var/lib/pacman/local/steam-1.0.0.87-3/files");
+    f << "%FILES%\nusr/bin/steam\nusr/share/applications/steam.desktop\n"
+      << "usr/share/icons/hicolor/256x256/apps/steam.png\n";
+  }
+
+  auto cand = DetectPacmanPackage(overlay, overlay + "/var/lib/pacman/local/steam-1.0.0.87-3/desc");
+  REQUIRE(cand.has_value());
+  CHECK(cand->shape == ShapeType::Pacman);
+  CHECK(cand->name == "steam");
+  CHECK(cand->exec_field == "%U");
+  REQUIRE(cand->default_args.size() == 1);
+  CHECK(cand->default_args[0] == "-tcp");
+  CHECK(cand->icon_path == overlay + "/usr/share/icons/hicolor/256x256/apps/steam.png");
+
+  fs::remove_all(overlay);
+}
